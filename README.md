@@ -1,7 +1,8 @@
 # install.sh
 
 Bootstrap-скрипт для установки базового набора админских утилит на удалённые
-машины. Доставка — через `curl`, установка — через `apt`.
+машины. Доставка — через `curl`, установка — через `apt` плюс официальные
+установщики для инструментов, которых нет в репозиториях.
 
 Один файл, без внешних зависимостей кроме `apt` и coreutils.
 
@@ -26,7 +27,9 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
 2. обновит индекс пакетов (`apt-get update`);
 3. пропустит уже установленные пакеты;
 4. поставит недостающие одним вызовом `apt-get install`;
-5. проверит результат и выведет сводку.
+5. поставит extras (oh-my-zsh, nvm, node LTS, deno, opencode, VS Code Server)
+   в домашний каталог пользователя, от имени которого вызвали скрипт;
+6. проверит результат и выведет сводку.
 
 Повторный запуск безопасен: уже установленное не переустанавливается.
 
@@ -47,6 +50,36 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
 | `dnsutils`   | `dig`, `nslookup`                  |
 | `traceroute` | диагностика маршрутов             |
 | `ncdu`       | анализ занимаемого диска          |
+| `zsh`        | shell (нужен для oh-my-zsh)        |
+| `ca-certificates` | корневые сертификаты HTTPS    |
+| `libatomic1`, `libstdc++6` | runtime-библиотеки для node / VS Code Server |
+
+## Extras
+
+Эти инструменты ставятся не из `apt`, а их собственными установщиками, **в
+домашний каталог пользователя** (не в `/root`): если скрипт запущен через
+`sudo`, берётся пользователь из `SUDO_USER`.
+
+| Extra | Что ставится | Куда |
+| ----- | ------------ | ---- |
+| `oh-my-zsh` | [ohmyz.sh](https://ohmyz.sh/) | `~/.oh-my-zsh`, шаблон `~/.zshrc` (старый `~/.zshrc` сохраняется как `~/.zshrc.pre-oh-my-zsh`) |
+| `nvm` | [nvm](https://github.com/nvm-sh/nvm) | `~/.nvm` + блок в rc-файл login-шелла |
+| `node-lts` | Node.js LTS через nvm | `~/.nvm/versions/node/*`, alias `default` → `lts/*` |
+| `deno` | [deno](https://deno.com/) | `~/.deno` |
+| `opencode` | [opencode](https://opencode.ai/) | `~/.opencode/bin` |
+| `vscode-server` | VS Code Server для Remote-SSH | `~/.vscode-server/bin/<commit>/` |
+
+Порядок важен: `oh-my-zsh` создаёт `~/.zshrc`, и уже после этого `nvm` дописывает
+в него свой блок.
+
+`vscode-server` качается с официального API Microsoft, архив сверяется по
+SHA-256 из ответа API и раскладывается в `~/.vscode-server/bin/<commit>/` —
+это тот же путь, который проверяет расширение Remote-SSH. Если версия
+установленного на клиенте VS Code отличается, расширение докачает свою
+сборку сервера.
+
+Все extras ставят единицы `PATH` в rc-файлы пользователя (`~/.zshrc`,
+`~/.bashrc`, `~/.profile`), чтобы инструменты были доступны и в zsh, и в bash.
 
 ## Примеры
 
@@ -62,6 +95,15 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
 
 # набор по умолчанию + дополнительные пакеты
 curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --defaults nginx redis-server
+
+# только часть extras
+curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --extras oh-my-zsh,node-lts
+
+# без extras (быстрее, ничего не качается в home)
+curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --no-extras
+
+# zsh как shell по умолчанию для пользователя
+curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --chsh
 
 # полный вывод apt-get
 curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --verbose
@@ -88,10 +130,16 @@ sudo ./install.sh --defaults nginx
 | `--skip-update` | не выполнять `apt-get update`                            |
 | `--defaults`    | ставить набор по умолчанию **плюс** указанные пакеты     |
 | `-v`, `--verbose`| показывать полный вывод `apt-get`                        |
+| `--no-extras`   | не ставить extras (oh-my-zsh, nvm, node-lts, deno, opencode, vscode-server) |
+| `--extras LIST` | ставить только указанные extras, через запятую            |
+| `--chsh`        | сделать `zsh` shell по умолчанию для пользователя        |
 
 Без позиционных аргументов ставится набор по умолчанию. Позиционные аргументы
 **заменяют** набор по умолчанию; чтобы добавить, а не заменить, используйте
 `--defaults`. Повторы автоматически удаляются.
+
+Extras ставятся всегда (кроме `--no-extras`), независимо от списка apt-пакетов.
+`--extras` ограничивает их состав.
 
 ## Коды возврата
 
@@ -119,6 +167,19 @@ DEFAULT_PACKAGES=(
 именно в том виде, в каком они лежат в репозитории (например, `fd-find`,
 `dnsutils`, `net-tools`).
 
+Список extras — в массиве `DEFAULT_EXTRAS` рядом:
+
+```bash
+DEFAULT_EXTRAS=(
+  oh-my-zsh
+  nvm
+  node-lts
+  deno
+  opencode
+  vscode-server
+)
+```
+
 ## Как это устроено
 
 - Никаких временных файлов и внешних скриптов: только `apt-get`, `apt-cache`,
@@ -137,6 +198,13 @@ DEFAULT_PACKAGES=(
   раздел `unavailable` в сводке, а скрипт завершается с кодом `1`.
 - Если скрипт запущен из файла от не-root пользователя, он перезапускает себя
   через `sudo`. При запуске через pipe (`curl | bash`) нужен `sudo` в команде.
+- Extras выполняются от имени пользователя, который вызвал скрипт: берётся
+  `SUDO_USER`, иначе текущий пользователь. `HOME` и `SHELL` подставляются
+  явно, чтобы установщики правильно правили rc-файлы.
+- oh-my-zsh запускается с `--unattended`: смена шелла не выполняется, старый
+  `~/.zshrc` сохраняется как `~/.zshrc.pre-oh-my-zsh`.
+- VS Code Server качается через официальный API Microsoft, SHA-256 архива
+  сверяется с ответом API, распаковка — в `~/.vscode-server/bin/<commit>/`.
 
 ## Безопасность
 
@@ -155,10 +223,22 @@ sudo bash install.sh
 ## Отладка
 
 - `--dry-run` — посмотреть, что именно будет поставлено;
-- `--verbose` — увидеть полный вывод `apt-get`;
-- повторный запуск не трогает уже установленные пакеты;
+- `--verbose` — увидеть полный вывод `apt-get` и установщиков;
+- повторный запуск не трогает уже установленные пакеты и extras;
 - если `apt-get update` падает (например, из-за недоступного зеркала), запустите
-  скрипт с `--skip-update`, чтобы использовать имеющийся индекс.
+  скрипт с `--skip-update`, чтобы использовать имеющийся индекс;
+- `node` после установки виден в интерактивных и login-шеллах; для
+  неинтерактивных `ssh host 'node -v'` нужен `bash -l` либо ручной `PATH`.
+
+### Не сработало
+
+| Симптом | Причина и решение |
+| ------- | ----------------- |
+| `node: error while loading shared libraries: libatomic.so.1` | не хватает `libatomic1` — он в наборе по умолчанию, поставьте пакет вручную: `apt-get install -y libatomic1` |
+| `opencode` / `deno` не найдены | PATH добавляется в rc-файлы; откройте новый терминал или `source ~/.zshrc` |
+| `nvm` не найден | nvm подключается в rc-файле login-шелла; `source ~/.bashrc` |
+| extras поставились в чужой home | экстрас ставятся от имени `SUDO_USER`; запустите `sudo -u <user> -H bash install.sh` |
+| `VS Code Server` не используется клиентом | расширение Remote-SSH ставит сервер своей версии, если она отличается от установленной |
 
 ### Enterprise-репозитории (401 Unauthorized)
 

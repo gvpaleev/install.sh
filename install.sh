@@ -11,6 +11,9 @@ set -Eeuo pipefail
 
 PROG="install.sh"
 SCRIPT_URL="https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh"
+NVM_INSTALL_URL="https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh"
+DENO_INSTALL_URL="https://deno.land/install.sh"
+VSCODE_SERVER_API="https://update.code.visualstudio.com/api/update/server-linux-x64/stable/latest"
 
 DEFAULT_PACKAGES=(
   jq
@@ -26,6 +29,24 @@ DEFAULT_PACKAGES=(
   dnsutils
   traceroute
   ncdu
+  zsh
+  # runtime libraries for node (libatomic), deno and the VS Code Server
+  ca-certificates
+  libatomic1
+  libstdc++6
+)
+
+# Tools that are not shipped as Debian/Ubuntu packages and are installed with
+# their own installers, in the home directory of the invoking user.
+# The order matters: oh-my-zsh creates ~/.zshrc, nvm then patches the profile
+# of the login shell.
+DEFAULT_EXTRAS=(
+  oh-my-zsh
+  nvm
+  node-lts
+  deno
+  opencode
+  vscode-server
 )
 
 APT_OPTS=(
@@ -39,6 +60,8 @@ DRY_RUN=0
 SKIP_UPDATE=0
 VERBOSE=0
 USE_DEFAULTS=0
+EXTRAS_ENABLED=1
+CHSH=0
 
 PACKAGES=()
 EXTRA_PACKAGES=()
@@ -48,6 +71,13 @@ UNAVAILABLE=()
 INSTALLED_NOW=()
 FAILED=()
 SKIPPED_SOURCES=()
+EXTRAS_SELECTED=()
+INSTALLED_EXTRAS=()
+FAILED_EXTRAS=()
+
+TARGET_USER=""
+TARGET_HOME=""
+TARGET_SHELL=""
 
 APT_LAST_ERROR=""
 
@@ -104,6 +134,9 @@ arguments replace the default set; use --defaults to add them to it.
 Default packages:
   ${DEFAULT_PACKAGES[*]}
 
+Extras (installed with their own installers, in the home of the invoking user):
+  ${DEFAULT_EXTRAS[*]}
+
 Options:
   -h, --help         Show this help and exit
       --list         Print the default package list (one per line) and exit
@@ -111,6 +144,9 @@ Options:
       --skip-update  Do not run apt-get update
       --defaults     Install the default set plus the given packages
   -v, --verbose      Stream full apt-get output
+      --no-extras    Skip the extras (${DEFAULT_EXTRAS[*]})
+      --extras LIST  Install only the listed extras (comma separated)
+      --chsh         Set zsh as the default shell of the target user
 
 Examples:
   # default set
@@ -176,6 +212,7 @@ parse_args() {
         ;;
       --list)
         printf '%s\n' "${DEFAULT_PACKAGES[@]}"
+        printf 'extras: %s\n' "${DEFAULT_EXTRAS[*]}" >&2
         exit 0
         ;;
       -n | --dry-run)
@@ -186,6 +223,21 @@ parse_args() {
         ;;
       --defaults)
         USE_DEFAULTS=1
+        ;;
+      --no-extras)
+        EXTRAS_ENABLED=0
+        ;;
+      --extras)
+        shift
+        if (($# == 0)); then
+          err "--extras requires a list of extras"
+          usage >&2
+          exit 2
+        fi
+        IFS=',' read -r -a EXTRAS_SELECTED <<<"$1"
+        ;;
+      --chsh)
+        CHSH=1
         ;;
       -v | --verbose)
         VERBOSE=1
@@ -238,7 +290,25 @@ build_package_list() {
 is_installed() {
   local pkg=$1 status
   status=$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)
-  [[ $status == "install ok installed" ]]
+  if [[ $status == "install ok installed" ]]; then
+    return 0
+  fi
+  # Virtual package: e.g. "dnsutils" is provided by "bind9-dnsutils" on
+  # Debian trixie, so dpkg knows nothing about the name itself.
+  dpkg-query -W -f='${Package}\t${Status}\t${Provides}\n' 2>/dev/null |
+    awk -F'\t' -v wanted="$pkg" '
+      $2 == "install ok installed" {
+        count = split($3, items, ",")
+        for (i = 1; i <= count; i++) {
+          name = items[i]
+          sub(/[ \t]*\(.*/, "", name)
+          gsub(/^[ \t]+|[ \t]+$/, "", name)
+          if (name == wanted) {
+            found = 1
+          }
+        }
+      }
+      END { exit(found ? 0 : 1) }'
 }
 
 is_available() {
@@ -294,6 +364,322 @@ split_available() {
     TO_INSTALL=("${available[@]}")
   else
     TO_INSTALL=()
+  fi
+}
+
+normalize_extras() {
+  local -a normalized=()
+  local item
+  for item in "${EXTRAS_SELECTED[@]}"; do
+    item=${item//[[:space:]]/}
+    if [[ -z $item ]]; then
+      continue
+    fi
+    normalized+=("$item")
+  done
+  EXTRAS_SELECTED=()
+  if ((${#normalized[@]} > 0)); then
+    EXTRAS_SELECTED=("${normalized[@]}")
+  fi
+}
+
+# The extras live in the home directory of the user who invoked the script,
+# not in the home of root.
+resolve_target_user() {
+  local user=${SUDO_USER:-}
+  if [[ -z $user || $user == root ]]; then
+    user=$(id -un)
+  fi
+  TARGET_USER=$user
+  TARGET_HOME=$(awk -F: -v u="$user" '$1 == u {print $6; exit}' /etc/passwd)
+  TARGET_SHELL=$(awk -F: -v u="$user" '$1 == u {print $7; exit}' /etc/passwd)
+  if [[ -z $TARGET_HOME ]]; then
+    TARGET_HOME=$HOME
+  fi
+  if [[ -z $TARGET_SHELL ]]; then
+    TARGET_SHELL=/bin/sh
+  fi
+}
+
+run_as_target() {
+  local cmd=$1
+  if [[ $TARGET_USER == "$(id -un)" ]]; then
+    HOME="$TARGET_HOME" SHELL="$TARGET_SHELL" bash -c "$cmd"
+    return $?
+  fi
+  if have sudo; then
+    sudo -u "$TARGET_USER" -H env "HOME=$TARGET_HOME" "SHELL=$TARGET_SHELL" bash -c "$cmd"
+    return $?
+  fi
+  su -s /bin/bash "$TARGET_USER" -c "$cmd"
+}
+
+extras_run() {
+  local name=$1 cmd=$2
+  local log_file
+
+  if ((VERBOSE)); then
+    run_as_target "$cmd"
+    return $?
+  fi
+
+  log_file=$(mktemp)
+  if run_as_target "$cmd" >"$log_file" 2>&1; then
+    rm -f "$log_file"
+    return 0
+  fi
+  err "Installation of ${name} failed:"
+  tail -n 20 "$log_file" >&2
+  rm -f "$log_file"
+  return 1
+}
+
+install_oh_my_zsh() {
+  if [[ -d $TARGET_HOME/.oh-my-zsh ]]; then
+    ok "oh-my-zsh is already installed for ${TARGET_USER}"
+    return 0
+  fi
+  if ! have zsh; then
+    warn "zsh is not installed, skipping oh-my-zsh"
+    return 1
+  fi
+  log "Installing oh-my-zsh for ${TARGET_USER}"
+  if extras_run "oh-my-zsh" 'curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh | sh -s -- --unattended'; then
+    INSTALLED_EXTRAS+=("oh-my-zsh")
+    return 0
+  fi
+  return 1
+}
+
+install_opencode() {
+  if [[ -x $TARGET_HOME/.opencode/bin/opencode ]]; then
+    ok "opencode is already installed for ${TARGET_USER}"
+    return 0
+  fi
+  log "Installing opencode for ${TARGET_USER}"
+  if extras_run "opencode" 'curl -fsSL https://opencode.ai/v2/install | bash'; then
+    INSTALLED_EXTRAS+=("opencode")
+    ensure_path_line ".opencode/bin" "opencode"
+    return 0
+  fi
+  return 1
+}
+
+install_nvm() {
+  if [[ -s $TARGET_HOME/.nvm/nvm.sh ]]; then
+    ok "nvm is already installed for ${TARGET_USER}"
+    ensure_nvm_profile
+    return 0
+  fi
+  log "Installing nvm for ${TARGET_USER}"
+  if extras_run "nvm" "curl -o- ${NVM_INSTALL_URL} | bash"; then
+    INSTALLED_EXTRAS+=("nvm")
+    ensure_nvm_profile
+    return 0
+  fi
+  return 1
+}
+
+# nvm patches the profile of the login shell only, so login shells that do not
+# read it (and scripts run over ssh) would not find node.
+ensure_nvm_profile() {
+  local profile="$TARGET_HOME/.profile"
+  if [[ ! -f $profile ]]; then
+    return 0
+  fi
+  if grep -q 'NVM_DIR' "$profile"; then
+    return 0
+  fi
+  cat >>"$profile" <<'PROFILE'
+
+# nvm, loaded for login shells as well
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+PROFILE
+  ok "Added nvm to ${profile}"
+}
+
+install_node_lts() {
+  local nvm_ls
+  if [[ ! -s $TARGET_HOME/.nvm/nvm.sh ]]; then
+    warn "nvm is not installed, installing it first"
+    install_nvm || return 1
+  fi
+  # shellcheck disable=SC2016  # $HOME must stay literal for the target shell
+  nvm_ls=$(run_as_target 'source "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 && nvm ls --no-colors 2>/dev/null' 2>/dev/null || true)
+  if [[ $nvm_ls == *"lts/"* ]]; then
+    ok "Node.js LTS is already installed for ${TARGET_USER}"
+    return 0
+  fi
+  log "Installing Node.js LTS for ${TARGET_USER}"
+  # shellcheck disable=SC2016  # $HOME must stay literal for the target shell
+  if extras_run "node-lts" 'source "$HOME/.nvm/nvm.sh" && nvm install --lts && nvm alias default "lts/*"'; then
+    INSTALLED_EXTRAS+=("node-lts")
+    ensure_nvm_profile
+    return 0
+  fi
+  return 1
+}
+
+install_deno() {
+  if [[ -x $TARGET_HOME/.deno/bin/deno ]]; then
+    ok "deno is already installed for ${TARGET_USER}"
+    return 0
+  fi
+  log "Installing deno for ${TARGET_USER}"
+  if extras_run "deno" "curl -fsSL ${DENO_INSTALL_URL} | sh -s -- -y"; then
+    INSTALLED_EXTRAS+=("deno")
+    ensure_path_line ".deno/bin" "deno"
+    return 0
+  fi
+  return 1
+}
+
+install_vscode_server() {
+  local json commit url sha tmp_dir tarball server_dir
+
+  json=$(curl -fsSL --max-time 30 "$VSCODE_SERVER_API") || {
+    err "Could not fetch the VS Code Server release information"
+    return 1
+  }
+  commit=$(printf '%s' "$json" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+  url=$(printf '%s' "$json" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+  sha=$(printf '%s' "$json" | sed -n 's/.*"sha256hash":"\([^"]*\)".*/\1/p')
+
+  if [[ -z $commit || -z $url ]]; then
+    err "Unexpected VS Code Server release information"
+    return 1
+  fi
+
+  server_dir="$TARGET_HOME/.vscode-server/bin/$commit"
+  if [[ -x $server_dir/bin/code-server ]]; then
+    ok "VS Code Server ${commit} is already installed for ${TARGET_USER}"
+    return 0
+  fi
+
+  log "Downloading VS Code Server ${commit}"
+  tmp_dir=$(mktemp -d)
+  chmod 0755 "$tmp_dir"
+  tarball="$tmp_dir/server.tar.gz"
+  if ! curl -fsSL --max-time 900 -o "$tarball" "$url"; then
+    err "Could not download the VS Code Server"
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  chmod 0644 "$tarball"
+
+  if [[ -n $sha ]]; then
+    if ! printf '%s  %s\n' "$sha" "$tarball" | sha256sum -c - >/dev/null 2>&1; then
+      err "Checksum mismatch of the VS Code Server archive"
+      rm -rf "$tmp_dir"
+      return 1
+    fi
+  fi
+
+  log "Installing VS Code Server into ${server_dir}"
+  if ! run_as_target "set -e; mkdir -p '${server_dir}'; tar -xzf '${tarball}' -C '${server_dir}' --strip-components=1"; then
+    err "Could not extract the VS Code Server"
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+
+  INSTALLED_EXTRAS+=("vscode-server")
+  return 0
+}
+
+# The installers add themselves to the PATH of the login shell only, so make
+# sure they are reachable from every shell of the user.
+ensure_path_line() {
+  local dir=$1 comment=$2 rc
+  for rc in "$TARGET_HOME/.zshrc" "$TARGET_HOME/.bashrc" "$TARGET_HOME/.profile"; do
+    if [[ ! -f $rc ]]; then
+      continue
+    fi
+    if grep -qF "$dir" "$rc"; then
+      continue
+    fi
+    # shellcheck disable=SC2016  # $HOME/$PATH must stay literal in the rc file
+    printf '\n# %s\nexport PATH="$HOME/%s:$PATH"\n' "$comment" "$dir" >>"$rc"
+    ok "Added ${comment} to PATH in ${rc}"
+  done
+}
+
+set_default_shell_zsh() {
+  local zsh_path current
+  zsh_path=$(command -v zsh 2>/dev/null || true)
+  if [[ -z $zsh_path ]]; then
+    warn "zsh is not installed, keeping the current default shell"
+    return 0
+  fi
+  if ! grep -qxF "$zsh_path" /etc/shells 2>/dev/null; then
+    printf '%s\n' "$zsh_path" >>/etc/shells
+  fi
+  current=$(awk -F: -v u="$TARGET_USER" '$1 == u {print $7; exit}' /etc/passwd)
+  if [[ $current == "$zsh_path" ]]; then
+    ok "Default shell of ${TARGET_USER} is already ${zsh_path}"
+    return 0
+  fi
+  if chsh -s "$zsh_path" "$TARGET_USER" >/dev/null 2>&1; then
+    ok "Default shell of ${TARGET_USER} set to ${zsh_path}"
+  else
+    warn "Could not change the default shell of ${TARGET_USER}; run: chsh -s ${zsh_path}"
+  fi
+}
+
+install_extras() {
+  local -a selected=()
+  local extra
+
+  resolve_target_user
+
+  if ((EXTRAS_ENABLED == 0)); then
+    log "Skipping the extras (--no-extras)"
+  else
+    if ((${#EXTRAS_SELECTED[@]} > 0)); then
+      selected=("${EXTRAS_SELECTED[@]}")
+    else
+      selected=("${DEFAULT_EXTRAS[@]}")
+    fi
+
+    if ((${#selected[@]} > 0)); then
+      log "Extras: ${selected[*]} (user ${TARGET_USER}, home ${TARGET_HOME})"
+
+      for extra in "${selected[@]}"; do
+        case $extra in
+          oh-my-zsh)
+            install_oh_my_zsh || FAILED_EXTRAS+=("$extra")
+            ;;
+          nvm)
+            install_nvm || FAILED_EXTRAS+=("$extra")
+            ;;
+          node-lts)
+            install_node_lts || FAILED_EXTRAS+=("$extra")
+            ;;
+          deno)
+            install_deno || FAILED_EXTRAS+=("$extra")
+            ;;
+          opencode)
+            install_opencode || FAILED_EXTRAS+=("$extra")
+            ;;
+          vscode-server)
+            install_vscode_server || FAILED_EXTRAS+=("$extra")
+            ;;
+          *)
+            err "Unknown extra: ${extra}"
+            FAILED_EXTRAS+=("$extra")
+            ;;
+        esac
+      done
+
+      if ((${#INSTALLED_EXTRAS[@]} > 0)); then
+        ok "Extras installed: ${INSTALLED_EXTRAS[*]}"
+      fi
+    fi
+  fi
+
+  if ((CHSH)); then
+    set_default_shell_zsh
   fi
 }
 
@@ -444,7 +830,7 @@ install_packages() {
 }
 
 verify_installation() {
-  local pkg
+  local pkg status
   INSTALLED_NOW=()
   FAILED=()
 
@@ -452,7 +838,11 @@ verify_installation() {
     if is_installed "$pkg"; then
       INSTALLED_NOW+=("$pkg")
     else
-      FAILED+=("$pkg")
+      status=$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)
+      if [[ -z $status ]]; then
+        status="not installed"
+      fi
+      FAILED+=("$pkg ($status)")
     fi
   done
 }
@@ -466,13 +856,21 @@ print_group() {
 }
 
 print_summary() {
+  local src
   printf '\n' >&2
   log "Summary"
   print_group "installed now" "${INSTALLED_NOW[@]}"
   print_group "already installed" "${ALREADY_INSTALLED[@]}"
   print_group "unavailable" "${UNAVAILABLE[@]}"
   print_group "failed" "${FAILED[@]}"
-  print_group "skipped repos" "${SKIPPED_SOURCES[@]}"
+  print_group "extras" "${INSTALLED_EXTRAS[@]}"
+  print_group "extras failed" "${FAILED_EXTRAS[@]}"
+  if ((${#SKIPPED_SOURCES[@]} > 0)); then
+    printf '  %-18s\n' "skipped repos:" >&2
+    for src in "${SKIPPED_SOURCES[@]}"; do
+      printf '    %s\n' "$src" >&2
+    done
+  fi
 }
 
 run_dry_run() {
@@ -505,12 +903,27 @@ run_dry_run() {
       warn "The index was not updated during the dry run"
     fi
   fi
+
+  if ((EXTRAS_ENABLED)); then
+    local -a planned=()
+    if ((${#EXTRAS_SELECTED[@]} > 0)); then
+      planned=("${EXTRAS_SELECTED[@]}")
+    else
+      planned=("${DEFAULT_EXTRAS[@]}")
+    fi
+    if ((${#planned[@]} > 0)); then
+      printf '  %-18s %s\n' "would install extras:" "${planned[*]}" >&2
+    fi
+  else
+    printf '  %-18s %s\n' "extras:" "skipped (--no-extras)" >&2
+  fi
 }
 
 main() {
   check_bash
   parse_args "$@"
   check_platform
+  normalize_extras
 
   if ((DRY_RUN == 0)); then
     ensure_root "$@"
@@ -526,42 +939,40 @@ main() {
   fi
 
   if ((${#TO_INSTALL[@]} == 0)); then
-    ok "Nothing to do"
-    exit 0
-  fi
-
-  if ((DRY_RUN)); then
+    ok "Nothing to install"
+  elif ((DRY_RUN)); then
     run_dry_run
-    exit 0
-  fi
-
-  if ((SKIP_UPDATE)); then
-    warn "Skipping apt-get update (--skip-update)"
   else
-    apt_update
-  fi
+    if ((SKIP_UPDATE)); then
+      warn "Skipping apt-get update (--skip-update)"
+    else
+      apt_update
+    fi
 
-  split_available
+    split_available
 
-  if ((${#UNAVAILABLE[@]} > 0)); then
-    warn "Not available in apt: ${UNAVAILABLE[*]}"
-    if apt_index_is_empty; then
-      warn "The apt index is empty - rerun without --skip-update to fetch it"
+    if ((${#UNAVAILABLE[@]} > 0)); then
+      warn "Not available in apt: ${UNAVAILABLE[*]}"
+      if apt_index_is_empty; then
+        warn "The apt index is empty - rerun without --skip-update to fetch it"
+      fi
+    fi
+
+    if ((${#TO_INSTALL[@]} == 0)); then
+      err "No installable packages left"
+    else
+      install_packages
+      verify_installation
     fi
   fi
 
-  if ((${#TO_INSTALL[@]} == 0)); then
-    err "No installable packages left"
+  if ((DRY_RUN == 0)); then
+    install_extras
     print_summary
-    exit 1
-  fi
 
-  install_packages
-  verify_installation
-  print_summary
-
-  if ((${#UNAVAILABLE[@]} > 0)) || ((${#FAILED[@]} > 0)); then
-    exit 1
+    if ((${#UNAVAILABLE[@]} > 0)) || ((${#FAILED[@]} > 0)) || ((${#FAILED_EXTRAS[@]} > 0)); then
+      exit 1
+    fi
   fi
   exit 0
 }
