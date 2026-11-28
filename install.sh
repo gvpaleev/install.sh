@@ -17,7 +17,6 @@ VSCODE_SERVER_API="https://update.code.visualstudio.com/api/update/server-linux-
 
 DEFAULT_PACKAGES=(
   jq
-  curl
   wget
   git
   vim
