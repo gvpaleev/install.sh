@@ -123,14 +123,15 @@ SPINNER_DEPTH=0
 
 spinner_loop() {
   trap 'exit 0' TERM INT
+  set +e
   # shellcheck disable=SC1003  # the backslash is a literal frame
   local frames='|/-\'
   local index=0
   local started=$SECONDS
   while :; do
     printf '\r\033[K%s %s (%ss)' "${frames:index++%4:1}" \
-      "$(cat "$SPINNER_FILE" 2>/dev/null)" "$((SECONDS - started))"
-    sleep 0.2
+      "$(cat "$SPINNER_FILE" 2>/dev/null)" "$((SECONDS - started))" >&2
+    sleep 0.2 2>/dev/null || sleep 1
   done
 }
 
@@ -153,11 +154,27 @@ spinner_start() {
     return 0
   fi
 
+  # The description is printed first, so it stays visible even if the spinner
+  # cannot be drawn on this terminal.
+  printf '%s[%s]%s %s' "$C_INFO" "$PROG" "$C_RESET" "$text" >&2
+
   SPINNER_FILE=$(mktemp)
   printf '%s' "$text" >"$SPINNER_FILE"
   (spinner_loop) &
   SPINNER_PID=$!
   disown "$SPINNER_PID" 2>/dev/null || true
+
+  sleep 0.3
+  if ! kill -0 "$SPINNER_PID" 2>/dev/null; then
+    # the spinner died, keep the description as a normal line
+    SPINNER_PID=""
+    if [[ -n $SPINNER_FILE ]]; then
+      rm -f "$SPINNER_FILE"
+      SPINNER_FILE=""
+    fi
+    printf '\n' >&2
+    log "$text"
+  fi
 }
 
 spinner_stop() {
