@@ -47,6 +47,9 @@ TO_INSTALL=()
 UNAVAILABLE=()
 INSTALLED_NOW=()
 FAILED=()
+SKIPPED_SOURCES=()
+
+APT_LAST_ERROR=""
 
 if [[ -t 2 ]]; then
   C_RESET=$'\033[0m'
@@ -309,18 +312,126 @@ apt_run() {
     "${cmd[@]}" </dev/null >"$log_file" 2>&1; then
     err "Command failed: ${cmd[*]}"
     sed 's/^/    /' "$log_file" >&2
+    APT_LAST_ERROR=$(grep -m1 -E '^(E:|Err:)' "$log_file" || true)
+    if [[ -z $APT_LAST_ERROR ]]; then
+      APT_LAST_ERROR="apt-get exited with an error"
+    fi
     rm -f "$log_file"
     return 1
   fi
   rm -f "$log_file"
 }
 
+# apt-get update limited to a single source file (used by the per-repository
+# fallback). Never touches the lists of the other repositories.
+apt_update_source() {
+  local empty_list=$1 parts_dir=$2
+  local -a cmd=(
+    apt-get "${APT_OPTS[@]}"
+    -o APT::Get::List-Cleanup=0
+    -o "Dir::Etc::SourceList=$empty_list"
+    -o "Dir::Etc::SourceParts=$parts_dir"
+    update -q
+  )
+  local log_file
+
+  log_file=$(mktemp)
+  APT_LAST_ERROR=""
+  if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C \
+    "${cmd[@]}" </dev/null >"$log_file" 2>&1; then
+    APT_LAST_ERROR=$(grep -m1 -E '^(E:|Err:)' "$log_file" || true)
+    if [[ -z $APT_LAST_ERROR ]]; then
+      APT_LAST_ERROR="apt-get exited with an error"
+    fi
+    rm -f "$log_file"
+    return 1
+  fi
+  rm -f "$log_file"
+}
+
+# Updates every repository on its own and skips the unreachable ones
+# (enterprise repositories that need a subscription, dead mirrors, ...).
+# Returns 0 if at least one repository was refreshed.
+apt_update_per_source() {
+  local tmp_root unit_dir parts_dir empty_list
+  local unit_file line index=0 updated=0
+  local -a failures=()
+
+  tmp_root=$(mktemp -d)
+  unit_dir="$tmp_root/units"
+  parts_dir="$tmp_root/parts"
+  empty_list="$tmp_root/empty.list"
+  mkdir -p "$unit_dir" "$parts_dir"
+  : >"$empty_list"
+
+  if [[ -f /etc/apt/sources.list ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ -z ${line//[[:space:]]/} ]] || [[ $line == \#* ]]; then
+        continue
+      fi
+      index=$((index + 1))
+      printf '%s\n' "$line" >"$unit_dir/$(printf '%03d' "$index").list"
+    done < /etc/apt/sources.list
+  fi
+
+  if [[ -d /etc/apt/sources.list.d ]]; then
+    for unit_file in /etc/apt/sources.list.d/*; do
+      if [[ ! -f $unit_file ]]; then
+        continue
+      fi
+      index=$((index + 1))
+      cp -f "$unit_file" "$unit_dir/$(printf '%03d' "$index")-$(basename "$unit_file")" || true
+    done
+  fi
+
+  for unit_file in "$unit_dir"/*; do
+    if [[ ! -f $unit_file ]]; then
+      continue
+    fi
+    rm -f "${parts_dir:?}"/* 2>/dev/null || true
+    cp -f "$unit_file" "$parts_dir/$(basename "$unit_file")" || continue
+    if apt_update_source "$empty_list" "$parts_dir"; then
+      updated=$((updated + 1))
+    else
+      failures+=("$(basename "$unit_file") - ${APT_LAST_ERROR}")
+    fi
+  done
+
+  rm -rf "$tmp_root"
+
+  SKIPPED_SOURCES=()
+  if ((${#failures[@]} > 0)); then
+    SKIPPED_SOURCES=("${failures[@]}")
+  fi
+
+  if ((updated > 0)); then
+    return 0
+  fi
+  return 1
+}
+
 apt_update() {
   log "Refreshing apt package index"
-  if ! apt_run update -q; then
-    die "apt-get update failed; rerun with --skip-update to use the existing index"
+
+  if apt_run update -q; then
+    ok "Package index refreshed"
+    return 0
   fi
-  ok "Package index refreshed"
+
+  warn "apt-get update failed, retrying per repository"
+  if apt_update_per_source; then
+    ok "Package index refreshed for the reachable repositories"
+    if ((${#SKIPPED_SOURCES[@]} > 0)); then
+      warn "Skipped repositories (usually unreachable or need a subscription):"
+      local skipped
+      for skipped in "${SKIPPED_SOURCES[@]}"; do
+        printf '    %s\n' "$skipped" >&2
+      done
+    fi
+    return 0
+  fi
+
+  die "apt-get update failed for every repository; rerun with --skip-update to use the existing index"
 }
 
 install_packages() {
@@ -361,6 +472,7 @@ print_summary() {
   print_group "already installed" "${ALREADY_INSTALLED[@]}"
   print_group "unavailable" "${UNAVAILABLE[@]}"
   print_group "failed" "${FAILED[@]}"
+  print_group "skipped repos" "${SKIPPED_SOURCES[@]}"
 }
 
 run_dry_run() {

@@ -128,6 +128,10 @@ DEFAULT_PACKAGES=(
 - `apt-get` запускается с `-o DPkg::Lock::Timeout=120` и
   `-o Acquire::Retries=3` — не падает из-за блокировки от `unattended-upgrades`
   и переживает временные ошибки сети.
+- Если общий `apt-get update` падает (например, enterprise-репозиторий требует
+  подписку и отдаёт `401`), скрипт повторяет обновление **по каждому
+  репозиторию отдельно**, пропускает недоступные и продолжает установку.
+  Пропущенные репозитории и причина — в логе и в сводке (`skipped repos`).
 - Установка выполняется одним вызовом `apt-get install -y --no-install-recommends`.
 - Пакет, которого нет в репозитории, не срывает остальные: он попадает в
   раздел `unavailable` в сводке, а скрипт завершается с кодом `1`.
@@ -155,3 +159,34 @@ sudo bash install.sh
 - повторный запуск не трогает уже установленные пакеты;
 - если `apt-get update` падает (например, из-за недоступного зеркала), запустите
   скрипт с `--skip-update`, чтобы использовать имеющийся индекс.
+
+### Enterprise-репозитории (401 Unauthorized)
+
+Типичная ситуация на Proxmox VE: репозитории `enterprise.proxmox.com` требуют
+подписку и возвращают `401`, из-за чего общий `apt-get update` завершается с
+ошибкой, хотя обычные репозитории Debian/Ubuntu в порядке.
+
+Скрипт в этом случае:
+
+1. видит, что общий `apt-get update` не прошёл;
+2. обновляет репозитории по одному, каждый в изолированном окружении
+   (`APT::Get::List-Cleanup=0` не даёт apt удалить индексы остальных);
+3. пропускает недоступные и продолжает установку из доступных.
+
+В логе это выглядит так:
+
+```
+[install.sh] apt-get update failed, retrying per repository
+[install.sh] Package index refreshed for the reachable repositories
+[install.sh] Skipped repositories (usually unreachable or need a subscription):
+    001-pve-enterprise.list - E: Failed to fetch .../InRelease  401  Unauthorized
+```
+
+Если нужен пакет именно из пропущенного репозитория — настройте подписку или
+зеркало, либо установите этот пакет отдельно, добавив нужный репозиторий в
+`/etc/apt/sources.list.d/` и обновив индекс вручную:
+
+```bash
+apt-get update
+apt-get install -y proxmox-ve
+```
