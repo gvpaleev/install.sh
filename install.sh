@@ -597,8 +597,9 @@ build_menu_items() {
   MENU_WHIP=()
   MENU_INDEX_TAGS=()
 
+  # Nothing is selected by default: the user picks what is needed.
   for item in "${DEFAULT_PACKAGES[@]}"; do
-    MENU_WHIP+=("$item" "${item}  (apt)" "1")
+    MENU_WHIP+=("$item" "${item}  (apt)" "0")
     MENU_INDEX_TAGS+=("$item")
   done
 
@@ -607,7 +608,7 @@ build_menu_items() {
       if ((${#EXTRAS_SELECTED[@]} > 0)) && ! list_contains "$item" "${EXTRAS_SELECTED[@]}"; then
         continue
       fi
-      MENU_WHIP+=("$item" "${item}  (extra)" "1")
+      MENU_WHIP+=("$item" "${item}  (extra)" "0")
       MENU_INDEX_TAGS+=("$item")
     done
   fi
@@ -687,7 +688,7 @@ text_menu() {
     return 2
   fi
 
-  printf 'Enter numbers or ranges (e.g. 1,3-5,18), Enter = all, q = quit: ' >/dev/tty
+  printf 'Enter numbers or ranges (e.g. 1,3-5,18), Enter = none, q = quit: ' >/dev/tty
   if ! IFS= read -r -t 900 answer </dev/tty; then
     warn "No answer from the terminal"
     return 2
@@ -696,7 +697,8 @@ text_menu() {
   case ${answer// /} in
     "" | q | Q)
       if [[ -z ${answer// /} ]]; then
-        MENU_TAGS=("${MENU_INDEX_TAGS[@]}")
+        # nothing selected
+        MENU_TAGS=()
         return 0
       fi
       return 1

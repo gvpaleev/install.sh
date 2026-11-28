@@ -45,21 +45,23 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
 ## Интерактивный выбор
 
 Без аргументов и без `--yes` скрипт показывает чек-лист и ставит **только то,
-что отмечено**. По умолчанию отмечено всё — снимайте галочки с лишнего:
+что отмечено**. По умолчанию **не отмечено ничего** — отметьте нужное
+пробелом, `ENTER` подтверждает выбор:
 
 ```
 ┌ install.sh ─────────────────────────────────────────────────────────┐
 │ Select the packages to install (SPACE toggles, ENTER confirms)      │
 │                                                                        │
-│  [x] jq               (apt)     [ ] zsh             (apt)             │
-│  [x] curl             (apt)     [ ] oh-my-zsh       (extra)           │
+│  [ ] jq               (apt)     [ ] zsh             (apt)             │
+│  [ ] curl             (apt)     [ ] oh-my-zsh       (extra)           │
 │  ...                                                                  │
 │      [ ] nvm           (extra)   [ ] deno           (extra)           │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
 Управление: `SPACE` — переключить, стрелки — перемещение, `ENTER` — подтвердить,
-`ESC` — отменить (ничего не ставится).
+`ESC` — отменить (ничего не ставится). Если ничего не отмечено и нажать
+`ENTER`, скрипт ничего не устанавливает и выходит с кодом `0`.
 
 Меню рисуется через `whiptail`, он доставляется скриптом
 (`apt-get install whiptail`) перед показом меню. Выбранные пункты читаются
@@ -73,7 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
    1) jq (apt)
    2) curl (apt)
    ...
-Enter numbers or ranges (e.g. 1,3-5,18), Enter = all, q = quit: 1,3-5
+Enter numbers or ranges (e.g. 1,3-5,18), Enter = none, q = quit: 1,3-5
 ```
 
 Если терминала нет вовсе (CI, Ansible, cron), меню не показывается и
