@@ -82,7 +82,6 @@ FAILED_EXTRAS=()
 SELECTED_PACKAGES=()
 SELECTED_EXTRAS=()
 MENU_WHIP=()
-MENU_DIALOG=()
 MENU_INDEX_TAGS=()
 MENU_TAGS=()
 
@@ -572,9 +571,9 @@ tui_is_usable() {
   return 0
 }
 
-# whiptail and dialog are needed for the interactive checklist.
+# whiptail is needed for the interactive checklist.
 ensure_tui_dependencies() {
-  if have whiptail || have dialog; then
+  if have whiptail; then
     return 0
   fi
   if ((SKIP_UPDATE == 0)); then
@@ -582,26 +581,24 @@ ensure_tui_dependencies() {
       warn "Could not refresh the package index, trying to install the menu anyway"
     fi
   fi
-  spinner_start "Installing the menu dependencies (whiptail, dialog)"
-  if apt_run install -y -q --no-install-recommends whiptail dialog; then
+  spinner_start "Installing the menu dependency (whiptail)"
+  if apt_run install -y -q --no-install-recommends whiptail; then
     spinner_stop
     return 0
   fi
   spinner_stop
   report_apt_failure
-  warn "Could not install whiptail/dialog, falling back to the text menu"
+  warn "Could not install whiptail, falling back to the text menu"
   return 1
 }
 
 build_menu_items() {
   local item
   MENU_WHIP=()
-  MENU_DIALOG=()
   MENU_INDEX_TAGS=()
 
   for item in "${DEFAULT_PACKAGES[@]}"; do
     MENU_WHIP+=("$item" "${item}  (apt)" "1")
-    MENU_DIALOG+=("${item}  (apt)" "$item" "1")
     MENU_INDEX_TAGS+=("$item")
   done
 
@@ -611,13 +608,12 @@ build_menu_items() {
         continue
       fi
       MENU_WHIP+=("$item" "${item}  (extra)" "1")
-      MENU_DIALOG+=("${item}  (extra)" "$item" "1")
       MENU_INDEX_TAGS+=("$item")
     done
   fi
 }
 
-# whiptail and dialog draw the screen on stdout and write the selected tags
+# whiptail draws the screen on stdout and writes the selected tags
 # to stderr (the other way round when stdout is a terminal), so the tags are
 # picked out by matching the known items.
 filter_known_tags() {
@@ -632,37 +628,38 @@ filter_known_tags() {
 
 run_tui_checklist() {
   local text="Select the packages to install (SPACE toggles, ENTER confirms)"
-  local out_file err_file
+  local tags_file err_file
   TUI_OUTPUT=""
   TUI_ERROR=""
   TUI_STATUS=127
 
-  out_file=$(mktemp)
+  tags_file=$(mktemp)
   err_file=$(mktemp)
 
   if have whiptail; then
-    whiptail --title "$PROG" --separate-output --checklist "$text" 24 78 22 "${MENU_WHIP[@]}" >"$out_file" 2>"$err_file"
-    TUI_STATUS=$?
-  elif have dialog; then
-    dialog --stdout --separate-output --checklist "$text" 24 78 22 "${MENU_DIALOG[@]}" >"$out_file" 2>"$err_file"
+    # whiptail draws the interface on stdout (the terminal) and writes the
+    # selected items to fd 3, so they can be read from a file.
+    whiptail --title "$PROG" --separate-output --output-fd 3 --checklist "$text" 24 78 22 "${MENU_WHIP[@]}" \
+      3>"$tags_file" 2>"$err_file"
     TUI_STATUS=$?
   fi
 
   if ((TUI_STATUS == 0)); then
-    TUI_OUTPUT=$(filter_known_tags <"$out_file")
-    TUI_OUTPUT+=$'\n'
-    TUI_OUTPUT+=$(filter_known_tags <"$err_file")
+    TUI_OUTPUT=$(filter_known_tags <"$tags_file")
+    if [[ -z $TUI_OUTPUT ]]; then
+      TUI_OUTPUT=$(filter_known_tags <"$err_file")
+    fi
   elif [[ -s $err_file ]]; then
     # the menu itself failed, this is not a plain cancel
     TUI_ERROR=$(head -3 "$err_file")
     TUI_STATUS=2
   fi
 
-  rm -f "$out_file" "$err_file"
+  rm -f "$tags_file" "$err_file"
   return 0
 }
 
-# Fallback without whiptail/dialog: a numbered list read from /dev/tty.
+# Fallback without whiptail: a numbered list read from /dev/tty.
 text_menu() {
   local answer="" index=0 item
   local -a tokens=()
@@ -769,7 +766,7 @@ select_packages() {
   ensure_tui_dependencies
   build_menu_items
 
-  if tui_is_usable && (have whiptail || have dialog); then
+  if tui_is_usable && have whiptail; then
     run_tui_checklist
     case $TUI_STATUS in
       0)
