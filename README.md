@@ -158,8 +158,8 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
 # без меню, весь набор по умолчанию
 curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --yes
 
-# только указанные пакеты (заменяют набор по умолчанию)
-curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- git htop jq
+# конкретные tools: пакеты и extras (ставится ровно то, что перечислено)
+curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- neovim lazynvim deno
 
 # набор по умолчанию + дополнительные пакеты
 curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --defaults nginx redis-server
@@ -170,8 +170,8 @@ curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.s
 # без extras (быстрее, ничего не качается в home)
 curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --no-extras
 
-# zsh как shell по умолчанию для пользователя
-curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --chsh
+# не менять shell по умолчанию (по умолчанию ставится zsh)
+curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --no-chsh
 
 # полный вывод apt-get
 curl -fsSL https://raw.githubusercontent.com/gvpaleev/install.sh/trunk/install.sh | sudo bash -s -- --verbose
@@ -204,9 +204,11 @@ sudo ./install.sh --defaults nginx
 | `--no-chsh`     | не менять shell по умолчанию (по умолчанию ставится `zsh`) |
 
 Меню показывается, только если пользователь ничего не указал явно: нет
-позиционных пакетов, нет `--extras`, нет `--yes`. Позиционные аргументы
-**заменяют** набор по умолчанию; чтобы добавить, а не заменить, используйте
-`--defaults`. Повторы автоматически удаляются.
+позиционных пакетов, нет `--extras`, нет `--yes`. Позиционные аргументы —
+это **tools**, которые нужно поставить: имя пакета (`jq`, `neovim`) или имя
+extra (`oh-my-zsh`, `nvm`, `node-lts`, `lazynvim`, `deno`, `opencode`,
+`vscode-server`). Ставится ровно то, что перечислено; `--defaults` добавляет
+весь набор по умолчанию. Повторы автоматически удаляются.
 
 Extras ставятся всегда (кроме `--no-extras`), независимо от списка apt-пакетов.
 `--extras` ограничивает их состав.

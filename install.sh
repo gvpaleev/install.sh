@@ -70,6 +70,7 @@ APT_UPDATED=0
 
 PACKAGES=()
 EXTRA_PACKAGES=()
+REQUESTED_EXTRAS=()
 ALREADY_INSTALLED=()
 TO_INSTALL=()
 UNAVAILABLE=()
@@ -224,10 +225,13 @@ usage() {
 $PROG - install base admin utilities on Proxmox VE or Debian 13 (Linux amd64)
 
 Usage:
-  $PROG [options] [package ...]
+  $PROG [options] [tool ...]
 
 Without arguments and without --yes the script shows a checklist and installs
 only what you select.
+
+Positional arguments are the tools to install: a package name (jq, neovim) or
+an extra name (${DEFAULT_EXTRAS[*]}). Only the listed tools are installed.
 
 Supported systems:
   Proxmox VE, Debian 13
@@ -254,11 +258,11 @@ Examples:
   # interactive checklist
   curl -fsSL $SCRIPT_URL | sudo bash
 
+  # specific tools: packages and extras
+  curl -fsSL $SCRIPT_URL | sudo bash -s -- neovim lazynvim deno
+
   # default set without the menu
   curl -fsSL $SCRIPT_URL | sudo bash -s -- --yes
-
-  # only selected packages
-  curl -fsSL $SCRIPT_URL | sudo bash -s -- git htop jq
 
   # default set plus nginx
   curl -fsSL $SCRIPT_URL | sudo bash -s -- --defaults nginx
@@ -409,6 +413,9 @@ parse_args() {
         ;;
       *)
         EXTRA_PACKAGES+=("$1")
+        if is_known_extra "$1"; then
+          REQUESTED_EXTRAS+=("$1")
+        fi
         ;;
     esac
     shift
@@ -425,11 +432,20 @@ build_package_list() {
     return 0
   fi
 
-  if ((${#EXTRA_PACKAGES[@]} == 0)) || ((USE_DEFAULTS)); then
-    merged=("${DEFAULT_PACKAGES[@]}")
-  fi
   if ((${#EXTRA_PACKAGES[@]} > 0)); then
-    merged+=("${EXTRA_PACKAGES[@]}")
+    # the tools are named explicitly: only the apt ones are installed here,
+    # the extras are collected separately
+    for pkg in "${EXTRA_PACKAGES[@]}"; do
+      if is_known_extra "$pkg"; then
+        continue
+      fi
+      merged+=("$pkg")
+    done
+    if ((USE_DEFAULTS)); then
+      merged=("${DEFAULT_PACKAGES[@]}" "${merged[@]}")
+    fi
+  else
+    merged=("${DEFAULT_PACKAGES[@]}")
   fi
 
   PACKAGES=()
@@ -445,6 +461,37 @@ build_package_list() {
   if ((${#PACKAGES[@]} == 0)); then
     die "No packages to install"
   fi
+}
+
+# The extras to install: the ones named as arguments, plus the ones given with
+# --extras. Without any argument the whole default set is used.
+build_extras_list() {
+  local -a extras=()
+  local -A seen=()
+  local item
+
+  if ((${#REQUESTED_EXTRAS[@]} > 0)); then
+    extras=("${REQUESTED_EXTRAS[@]}")
+  fi
+  if ((${#EXTRAS_SELECTED[@]} > 0)); then
+    extras+=("${EXTRAS_SELECTED[@]}")
+  fi
+  if ((USE_DEFAULTS)); then
+    extras+=("${DEFAULT_EXTRAS[@]}")
+  fi
+  if ((${#EXTRA_PACKAGES[@]} == 0 && ${#EXTRAS_SELECTED[@]} == 0 && USE_DEFAULTS == 0)); then
+    extras=("${DEFAULT_EXTRAS[@]}")
+  fi
+
+  EXTRAS_SELECTED=()
+  for item in "${extras[@]}"; do
+    [[ -n $item ]] || continue
+    if [[ -n ${seen[$item]:-} ]]; then
+      continue
+    fi
+    seen[$item]=1
+    EXTRAS_SELECTED+=("$item")
+  done
 }
 
 is_installed() {
@@ -541,6 +588,19 @@ normalize_extras() {
   if ((${#normalized[@]} > 0)); then
     EXTRAS_SELECTED=("${normalized[@]}")
   fi
+
+  normalized=()
+  for item in "${REQUESTED_EXTRAS[@]}"; do
+    item=${item//[[:space:]]/}
+    if [[ -z $item ]]; then
+      continue
+    fi
+    normalized+=("$item")
+  done
+  REQUESTED_EXTRAS=()
+  if ((${#normalized[@]} > 0)); then
+    REQUESTED_EXTRAS=("${normalized[@]}")
+  fi
 }
 
 list_contains() {
@@ -560,6 +620,10 @@ mark_extra_installed() {
   if ! list_contains "$item" "${INSTALLED_EXTRAS[@]}"; then
     INSTALLED_EXTRAS+=("$item")
   fi
+}
+
+is_known_extra() {
+  list_contains "$1" "${DEFAULT_EXTRAS[@]}"
 }
 
 have_tty() {
@@ -1110,6 +1174,10 @@ install_extras() {
     else
       selected=("${DEFAULT_EXTRAS[@]}")
     fi
+    if ((${#selected[@]} == 0)); then
+      log "No extras to install"
+      return 0
+    fi
 
     if ((${#selected[@]} > 0)); then
       log "Extras: ${selected[*]} (user ${TARGET_USER}, home ${TARGET_HOME})"
@@ -1461,6 +1529,7 @@ main() {
     fi
   else
     build_package_list
+    build_extras_list
   fi
 
   if ((${#PACKAGES[@]} > 0)); then
