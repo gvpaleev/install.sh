@@ -62,6 +62,9 @@ VERBOSE=0
 USE_DEFAULTS=0
 EXTRAS_ENABLED=1
 CHSH=0
+YES=0
+INTERACTIVE=1
+MENU_SELECTED=0
 
 PACKAGES=()
 EXTRA_PACKAGES=()
@@ -75,6 +78,17 @@ EXTRAS_SELECTED=()
 INSTALLED_EXTRAS=()
 ALREADY_EXTRAS=()
 FAILED_EXTRAS=()
+SELECTED_PACKAGES=()
+SELECTED_EXTRAS=()
+MENU_WHIP=()
+MENU_DIALOG=()
+MENU_INDEX_TAGS=()
+MENU_TAGS=()
+
+SYSTEM_LABEL=""
+TUI_OUTPUT=""
+TUI_ERROR=""
+TUI_STATUS=0
 
 TARGET_USER=""
 TARGET_HOME=""
@@ -124,13 +138,16 @@ have() {
 
 usage() {
   cat <<EOF
-$PROG - install base admin utilities on Debian/Ubuntu (Linux amd64)
+$PROG - install base admin utilities on Proxmox VE or Debian 13 (Linux amd64)
 
 Usage:
   $PROG [options] [package ...]
 
-With no package arguments the default set is installed. Positional
-arguments replace the default set; use --defaults to add them to it.
+Without arguments and without --yes the script shows a checklist and installs
+only what you select.
+
+Supported systems:
+  Proxmox VE, Debian 13
 
 Default packages:
   ${DEFAULT_PACKAGES[*]}
@@ -145,16 +162,20 @@ Options:
       --skip-update  Do not run apt-get update
       --defaults     Install the default set plus the given packages
   -v, --verbose      Stream full apt-get output
+  -y, --yes          Do not show the menu, install the default set
       --no-extras    Skip the extras (${DEFAULT_EXTRAS[*]})
       --extras LIST  Install only the listed extras (comma separated)
       --chsh         Set zsh as the default shell of the target user
 
 Examples:
-  # default set
+  # interactive checklist
   curl -fsSL $SCRIPT_URL | sudo bash
 
+  # default set without the menu
+  curl -fsSL $SCRIPT_URL | sudo bash -s -- --yes
+
   # only selected packages
-  curl -fsSL $SCRIPT_URL | sudo bash -s -- git htop
+  curl -fsSL $SCRIPT_URL | sudo bash -s -- git htop jq
 
   # default set plus nginx
   curl -fsSL $SCRIPT_URL | sudo bash -s -- --defaults nginx
@@ -173,14 +194,61 @@ check_bash() {
   fi
 }
 
-check_platform() {
-  local os arch
-  os=$(uname -s)
-  arch=$(uname -m)
-
-  if [[ $os != Linux ]]; then
-    platform_die "Unsupported OS: ${os} (only Linux is supported)"
+# Reads a single key of /etc/os-release without sourcing the file, so the
+# environment of the script is not touched.
+os_release_field() {
+  local key=$1 value
+  if [[ ! -r /etc/os-release ]]; then
+    return 0
   fi
+  value=$(sed -n "s/^${key}=//p" /etc/os-release | head -1)
+  value=${value#\"}
+  value=${value%\"}
+  printf '%s' "$value"
+}
+
+# Only Proxmox VE and Debian 13 are supported.
+detect_system() {
+  local id version_id codename pretty pve_version
+
+  if [[ -f /etc/pve/version ]]; then
+    pve_version=$(cut -d/ -f2 /etc/pve/version 2>/dev/null | head -1)
+    SYSTEM_LABEL="Proxmox VE${pve_version:+ ${pve_version}}"
+    return 0
+  fi
+  if have pveversion; then
+    pve_version=$(pveversion 2>/dev/null | head -1 | cut -d/ -f2)
+    SYSTEM_LABEL="Proxmox VE${pve_version:+ ${pve_version}}"
+    return 0
+  fi
+
+  id=$(os_release_field ID)
+  version_id=$(os_release_field VERSION_ID)
+  codename=$(os_release_field VERSION_CODENAME)
+  pretty=$(os_release_field PRETTY_NAME)
+
+  if [[ $id == "debian" && $version_id == "13" ]]; then
+    SYSTEM_LABEL="Debian 13${codename:+ (${codename})}"
+    return 0
+  fi
+
+  SYSTEM_LABEL="${pretty:-unknown system}"
+  return 1
+}
+
+check_platform() {
+  local arch
+
+  if [[ $(uname -s) != Linux ]]; then
+    platform_die "Unsupported OS: $(uname -s) (only Linux is supported)"
+  fi
+
+  if ! detect_system; then
+    platform_die "Unsupported host: ${SYSTEM_LABEL}. Supported systems: Proxmox VE, Debian 13"
+  fi
+  log "Detected system: ${SYSTEM_LABEL}"
+
+  arch=$(uname -m)
   case $arch in
     x86_64 | amd64) ;;
     *) platform_die "Unsupported architecture: ${arch} (only amd64/x86_64 is supported)" ;;
@@ -240,6 +308,9 @@ parse_args() {
       --chsh)
         CHSH=1
         ;;
+      -y | --yes)
+        YES=1
+        ;;
       -v | --verbose)
         VERBOSE=1
         ;;
@@ -265,6 +336,11 @@ build_package_list() {
   local -a merged=()
   local -A seen=()
   local pkg
+
+  if ((MENU_SELECTED)); then
+    PACKAGES=("${SELECTED_PACKAGES[@]}")
+    return 0
+  fi
 
   if ((${#EXTRA_PACKAGES[@]} == 0)) || ((USE_DEFAULTS)); then
     merged=("${DEFAULT_PACKAGES[@]}")
@@ -382,6 +458,265 @@ normalize_extras() {
   if ((${#normalized[@]} > 0)); then
     EXTRAS_SELECTED=("${normalized[@]}")
   fi
+}
+
+list_contains() {
+  local needle=$1 item
+  shift
+  for item in "$@"; do
+    if [[ $item == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+have_tty() {
+  [[ -t 1 && -r /dev/tty ]]
+}
+
+# The checklist needs a terminal with a known size, otherwise whiptail and
+# dialog refuse to draw anything.
+tui_is_usable() {
+  local columns
+  if ! have_tty; then
+    return 1
+  fi
+  columns=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+  if [[ -z $columns || $columns -le 0 ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# whiptail and dialog are needed for the interactive checklist.
+ensure_tui_dependencies() {
+  if have whiptail || have dialog; then
+    return 0
+  fi
+  log "Installing the menu dependencies (whiptail, dialog)"
+  if ((SKIP_UPDATE == 0)); then
+    if ! apt_update --soft; then
+      warn "Could not refresh the package index, trying to install the menu anyway"
+    fi
+  fi
+  if ! apt_run install -y -q --no-install-recommends whiptail dialog; then
+    warn "Could not install whiptail/dialog, falling back to the text menu"
+    return 1
+  fi
+  return 0
+}
+
+build_menu_items() {
+  local item
+  MENU_WHIP=()
+  MENU_DIALOG=()
+  MENU_INDEX_TAGS=()
+
+  for item in "${DEFAULT_PACKAGES[@]}"; do
+    MENU_WHIP+=("$item" "${item}  (apt)" "1")
+    MENU_DIALOG+=("${item}  (apt)" "$item" "1")
+    MENU_INDEX_TAGS+=("$item")
+  done
+
+  if ((EXTRAS_ENABLED)); then
+    for item in "${DEFAULT_EXTRAS[@]}"; do
+      if ((${#EXTRAS_SELECTED[@]} > 0)) && ! list_contains "$item" "${EXTRAS_SELECTED[@]}"; then
+        continue
+      fi
+      MENU_WHIP+=("$item" "${item}  (extra)" "1")
+      MENU_DIALOG+=("${item}  (extra)" "$item" "1")
+      MENU_INDEX_TAGS+=("$item")
+    done
+  fi
+}
+
+# whiptail and dialog draw the screen on stdout and write the selected tags
+# to stderr (the other way round when stdout is a terminal), so the tags are
+# picked out by matching the known items.
+filter_known_tags() {
+  local line
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    if [[ -n $line ]] && list_contains "$line" "${MENU_INDEX_TAGS[@]}"; then
+      printf '%s\n' "$line"
+    fi
+  done
+}
+
+run_tui_checklist() {
+  local text="Select the packages to install (SPACE toggles, ENTER confirms)"
+  local out_file err_file
+  TUI_OUTPUT=""
+  TUI_ERROR=""
+  TUI_STATUS=127
+
+  out_file=$(mktemp)
+  err_file=$(mktemp)
+
+  if have whiptail; then
+    whiptail --title "$PROG" --separate-output --checklist "$text" 24 78 22 "${MENU_WHIP[@]}" >"$out_file" 2>"$err_file"
+    TUI_STATUS=$?
+  elif have dialog; then
+    dialog --stdout --separate-output --checklist "$text" 24 78 22 "${MENU_DIALOG[@]}" >"$out_file" 2>"$err_file"
+    TUI_STATUS=$?
+  fi
+
+  if ((TUI_STATUS == 0)); then
+    TUI_OUTPUT=$(filter_known_tags <"$out_file")
+    TUI_OUTPUT+=$'\n'
+    TUI_OUTPUT+=$(filter_known_tags <"$err_file")
+  elif [[ -s $err_file ]]; then
+    # the menu itself failed, this is not a plain cancel
+    TUI_ERROR=$(head -3 "$err_file")
+    TUI_STATUS=2
+  fi
+
+  rm -f "$out_file" "$err_file"
+  return 0
+}
+
+# Fallback without whiptail/dialog: a numbered list read from /dev/tty.
+text_menu() {
+  local answer="" index=0 item
+  local -a tokens=()
+  local token start end i number
+
+  printf '\n' >&2
+  log "Select the packages to install:"
+  printf '\n' >&2
+  for item in "${DEFAULT_PACKAGES[@]}"; do
+    index=$((index + 1))
+    printf '  %2d) %s (apt)\n' "$index" "$item" >&2
+  done
+  if ((EXTRAS_ENABLED)); then
+    for item in "${DEFAULT_EXTRAS[@]}"; do
+      if ((${#EXTRAS_SELECTED[@]} > 0)) && ! list_contains "$item" "${EXTRAS_SELECTED[@]}"; then
+        continue
+      fi
+      index=$((index + 1))
+      printf '  %2d) %s (extra)\n' "$index" "$item" >&2
+    done
+  fi
+  printf '\n' >&2
+
+  if [[ ! -r /dev/tty ]]; then
+    return 2
+  fi
+
+  printf 'Enter numbers or ranges (e.g. 1,3-5,18), Enter = all, q = quit: ' >/dev/tty
+  if ! IFS= read -r -t 900 answer </dev/tty; then
+    warn "No answer from the terminal"
+    return 2
+  fi
+
+  case ${answer// /} in
+    "" | q | Q)
+      if [[ -z ${answer// /} ]]; then
+        MENU_TAGS=("${MENU_INDEX_TAGS[@]}")
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+
+  read -r -a tokens <<<"${answer//,/ }"
+  MENU_TAGS=()
+  for token in "${tokens[@]}"; do
+    if [[ $token =~ ^[0-9]+$ ]]; then
+      number=$token
+    elif [[ $token =~ ^[0-9]+-[0-9]+$ ]]; then
+      start=${token%%-*}
+      end=${token##*-}
+      if ((start > end)); then
+        warn "Ignoring an invalid range: ${token}"
+        continue
+      fi
+      for ((i = start; i <= end; i++)); do
+        if ((i >= 1 && i <= ${#MENU_INDEX_TAGS[@]})); then
+          MENU_TAGS+=("${MENU_INDEX_TAGS[$((i - 1))]}")
+        else
+          warn "Ignoring an unknown number: ${i}"
+        fi
+      done
+      continue
+    else
+      warn "Ignoring an unknown value: ${token}"
+      continue
+    fi
+    if ((number >= 1 && number <= ${#MENU_INDEX_TAGS[@]})); then
+      MENU_TAGS+=("${MENU_INDEX_TAGS[$((number - 1))]}")
+    else
+      warn "Ignoring an unknown number: ${number}"
+    fi
+  done
+  return 0
+}
+
+apply_selection() {
+  local -a tags=("$@")
+  local item
+  SELECTED_PACKAGES=()
+  SELECTED_EXTRAS=()
+
+  for item in "${DEFAULT_PACKAGES[@]}"; do
+    if list_contains "$item" "${tags[@]}"; then
+      SELECTED_PACKAGES+=("$item")
+    fi
+  done
+  for item in "${DEFAULT_EXTRAS[@]}"; do
+    if list_contains "$item" "${tags[@]}"; then
+      SELECTED_EXTRAS+=("$item")
+    fi
+  done
+}
+
+# 0 = the user chose something, 1 = cancelled, 2 = no terminal (keep defaults)
+select_packages() {
+  local -a tags=()
+
+  if ! have_tty; then
+    log "No terminal detected, installing the default set"
+    return 2
+  fi
+
+  ensure_tui_dependencies
+  build_menu_items
+
+  if tui_is_usable && (have whiptail || have dialog); then
+    run_tui_checklist
+    case $TUI_STATUS in
+      0)
+        if [[ -n $TUI_OUTPUT ]]; then
+          mapfile -t tags <<<"$TUI_OUTPUT"
+        fi
+        apply_selection "${tags[@]}"
+        return 0
+        ;;
+      1 | 255)
+        return 1
+        ;;
+      *)
+        warn "The menu could not be displayed${TUI_ERROR:+: ${TUI_ERROR}}"
+        ;;
+    esac
+  elif ! have_tty; then
+    warn "The terminal size is unknown, falling back to the text menu"
+  fi
+
+  text_menu
+  case $? in
+    0)
+      apply_selection "${MENU_TAGS[@]}"
+      return 0
+      ;;
+    1)
+      return 1
+      ;;
+    *)
+      return 2
+      ;;
+  esac
 }
 
 # The extras live in the home directory of the user who invoked the script,
@@ -643,7 +978,7 @@ install_extras() {
   if ((EXTRAS_ENABLED == 0)); then
     log "Skipping the extras (--no-extras)"
   else
-    if ((${#EXTRAS_SELECTED[@]} > 0)); then
+    if ((MENU_SELECTED)) || ((${#EXTRAS_SELECTED[@]} > 0)); then
       selected=("${EXTRAS_SELECTED[@]}")
     else
       selected=("${DEFAULT_EXTRAS[@]}")
@@ -804,6 +1139,11 @@ apt_update_per_source() {
 }
 
 apt_update() {
+  local strict=1
+  if [[ ${1:-} == "--soft" ]]; then
+    strict=0
+  fi
+
   log "Refreshing apt package index"
 
   if apt_run update -q; then
@@ -824,7 +1164,10 @@ apt_update() {
     return 0
   fi
 
-  die "apt-get update failed for every repository; rerun with --skip-update to use the existing index"
+  if ((strict)); then
+    die "apt-get update failed for every repository; rerun with --skip-update to use the existing index"
+  fi
+  return 1
 }
 
 install_packages() {
@@ -928,17 +1271,57 @@ run_dry_run() {
 }
 
 main() {
+  local selection_status=0
+
   check_bash
   parse_args "$@"
   check_platform
   normalize_extras
 
+  if ((DRY_RUN)); then
+    INTERACTIVE=0
+  fi
+  if ((${#EXTRA_PACKAGES[@]} > 0)) || ((${#EXTRAS_SELECTED[@]} > 0)) || ((YES)); then
+    INTERACTIVE=0
+  fi
+
   if ((DRY_RUN == 0)); then
     ensure_root "$@"
   fi
 
-  build_package_list
-  log "Requested packages: ${PACKAGES[*]}"
+  if ((INTERACTIVE)); then
+    select_packages || selection_status=$?
+    case $selection_status in
+      0)
+        MENU_SELECTED=1
+        ;;
+      1)
+        log "Cancelled by the user, nothing was installed"
+        exit 0
+        ;;
+      *)
+        MENU_SELECTED=0
+        ;;
+    esac
+  fi
+
+  if ((MENU_SELECTED)); then
+    PACKAGES=("${SELECTED_PACKAGES[@]}")
+    EXTRAS_SELECTED=("${SELECTED_EXTRAS[@]}")
+    if ((${#PACKAGES[@]} == 0 && ${#EXTRAS_SELECTED[@]} == 0)); then
+      log "Nothing was selected, nothing to install"
+      exit 0
+    fi
+  else
+    build_package_list
+  fi
+
+  if ((${#PACKAGES[@]} > 0)); then
+    log "Selected packages: ${PACKAGES[*]}"
+  fi
+  if ((${#EXTRAS_SELECTED[@]} > 0)); then
+    log "Selected extras: ${EXTRAS_SELECTED[*]}"
+  fi
 
   classify_installed
 
