@@ -73,6 +73,7 @@ FAILED=()
 SKIPPED_SOURCES=()
 EXTRAS_SELECTED=()
 INSTALLED_EXTRAS=()
+ALREADY_EXTRAS=()
 FAILED_EXTRAS=()
 
 TARGET_USER=""
@@ -437,6 +438,7 @@ extras_run() {
 install_oh_my_zsh() {
   if [[ -d $TARGET_HOME/.oh-my-zsh ]]; then
     ok "oh-my-zsh is already installed for ${TARGET_USER}"
+    ALREADY_EXTRAS+=("oh-my-zsh")
     return 0
   fi
   if ! have zsh; then
@@ -454,6 +456,7 @@ install_oh_my_zsh() {
 install_opencode() {
   if [[ -x $TARGET_HOME/.opencode/bin/opencode ]]; then
     ok "opencode is already installed for ${TARGET_USER}"
+    ALREADY_EXTRAS+=("opencode")
     return 0
   fi
   log "Installing opencode for ${TARGET_USER}"
@@ -468,6 +471,7 @@ install_opencode() {
 install_nvm() {
   if [[ -s $TARGET_HOME/.nvm/nvm.sh ]]; then
     ok "nvm is already installed for ${TARGET_USER}"
+    ALREADY_EXTRAS+=("nvm")
     ensure_nvm_profile
     return 0
   fi
@@ -509,6 +513,7 @@ install_node_lts() {
   nvm_ls=$(run_as_target 'source "$HOME/.nvm/nvm.sh" >/dev/null 2>&1 && nvm ls --no-colors 2>/dev/null' 2>/dev/null || true)
   if [[ $nvm_ls == *"lts/"* ]]; then
     ok "Node.js LTS is already installed for ${TARGET_USER}"
+    ALREADY_EXTRAS+=("node-lts")
     return 0
   fi
   log "Installing Node.js LTS for ${TARGET_USER}"
@@ -524,6 +529,7 @@ install_node_lts() {
 install_deno() {
   if [[ -x $TARGET_HOME/.deno/bin/deno ]]; then
     ok "deno is already installed for ${TARGET_USER}"
+    ALREADY_EXTRAS+=("deno")
     return 0
   fi
   log "Installing deno for ${TARGET_USER}"
@@ -554,6 +560,7 @@ install_vscode_server() {
   server_dir="$TARGET_HOME/.vscode-server/bin/$commit"
   if [[ -x $server_dir/bin/code-server ]]; then
     ok "VS Code Server ${commit} is already installed for ${TARGET_USER}"
+    ALREADY_EXTRAS+=("vscode-server")
     return 0
   fi
 
@@ -864,6 +871,7 @@ print_summary() {
   print_group "unavailable" "${UNAVAILABLE[@]}"
   print_group "failed" "${FAILED[@]}"
   print_group "extras" "${INSTALLED_EXTRAS[@]}"
+  print_group "extras already" "${ALREADY_EXTRAS[@]}"
   print_group "extras failed" "${FAILED_EXTRAS[@]}"
   if ((${#SKIPPED_SOURCES[@]} > 0)); then
     printf '  %-18s\n' "skipped repos:" >&2
