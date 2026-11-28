@@ -65,6 +65,7 @@ CHSH=0
 YES=0
 INTERACTIVE=1
 MENU_SELECTED=0
+APT_UPDATED=0
 
 PACKAGES=()
 EXTRA_PACKAGES=()
@@ -115,6 +116,69 @@ ok() { printf '%s[%s]%s %s\n' "$C_OK" "$PROG" "$C_RESET" "$*" >&2; }
 warn() { printf '%s[%s]%s %s\n' "$C_WARN" "$PROG" "$C_RESET" "$*" >&2; }
 err() { printf '%s[%s]%s %s\n' "$C_ERR" "$PROG" "$C_RESET" "$*" >&2; }
 
+# Spinner for the long steps: shows what is happening and how long it takes.
+SPINNER_PID=""
+SPINNER_FILE=""
+SPINNER_DEPTH=0
+
+spinner_loop() {
+  trap 'exit 0' TERM INT
+  # shellcheck disable=SC1003  # the backslash is a literal frame
+  local frames='|/-\'
+  local index=0
+  local started=$SECONDS
+  while :; do
+    printf '\r\033[K%s %s (%ss)' "${frames:index++%4:1}" \
+      "$(cat "$SPINNER_FILE" 2>/dev/null)" "$((SECONDS - started))"
+    sleep 0.2
+  done
+}
+
+spinner_text() {
+  if [[ -n $SPINNER_FILE ]]; then
+    printf '%s' "$1" >"$SPINNER_FILE"
+  fi
+}
+
+spinner_start() {
+  local text=$1
+  SPINNER_DEPTH=$((SPINNER_DEPTH + 1))
+
+  if [[ ! -t 2 ]]; then
+    log "$text"
+    return 0
+  fi
+  if ((SPINNER_DEPTH > 1)); then
+    spinner_text "$text"
+    return 0
+  fi
+
+  SPINNER_FILE=$(mktemp)
+  printf '%s' "$text" >"$SPINNER_FILE"
+  (spinner_loop) &
+  SPINNER_PID=$!
+  disown "$SPINNER_PID" 2>/dev/null || true
+}
+
+spinner_stop() {
+  if ((SPINNER_DEPTH > 0)); then
+    SPINNER_DEPTH=$((SPINNER_DEPTH - 1))
+  fi
+  if ((SPINNER_DEPTH > 0)); then
+    return 0
+  fi
+  if [[ -n $SPINNER_PID ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+    if [[ -n $SPINNER_FILE ]]; then
+      rm -f "$SPINNER_FILE"
+      SPINNER_FILE=""
+    fi
+    printf '\r\033[K'
+  fi
+}
+
 die() {
   err "$*"
   exit 1
@@ -128,9 +192,11 @@ platform_die() {
 # shellcheck disable=SC2329  # invoked via the ERR trap below
 on_error() {
   local exit_code=$1 line=$2 command=$3
+  spinner_stop
   err "Command failed with exit code ${exit_code} at line ${line}: ${command}"
 }
 trap 'on_error $? "$LINENO" "$BASH_COMMAND"' ERR
+trap 'spinner_stop' EXIT
 
 have() {
   command -v "$1" >/dev/null 2>&1
@@ -494,17 +560,20 @@ ensure_tui_dependencies() {
   if have whiptail || have dialog; then
     return 0
   fi
-  log "Installing the menu dependencies (whiptail, dialog)"
   if ((SKIP_UPDATE == 0)); then
     if ! apt_update --soft; then
       warn "Could not refresh the package index, trying to install the menu anyway"
     fi
   fi
-  if ! apt_run install -y -q --no-install-recommends whiptail dialog; then
-    warn "Could not install whiptail/dialog, falling back to the text menu"
-    return 1
+  spinner_start "Installing the menu dependencies (whiptail, dialog)"
+  if apt_run install -y -q --no-install-recommends whiptail dialog; then
+    spinner_stop
+    return 0
   fi
-  return 0
+  spinner_stop
+  report_apt_failure
+  warn "Could not install whiptail/dialog, falling back to the text menu"
+  return 1
 }
 
 build_menu_items() {
@@ -751,7 +820,7 @@ run_as_target() {
 }
 
 extras_run() {
-  local name=$1 cmd=$2
+  local name=$1 cmd=$2 text=$3
   local log_file
 
   if ((VERBOSE)); then
@@ -760,10 +829,13 @@ extras_run() {
   fi
 
   log_file=$(mktemp)
+  spinner_start "$text"
   if run_as_target "$cmd" >"$log_file" 2>&1; then
+    spinner_stop
     rm -f "$log_file"
     return 0
   fi
+  spinner_stop
   err "Installation of ${name} failed:"
   tail -n 20 "$log_file" >&2
   rm -f "$log_file"
@@ -773,15 +845,14 @@ extras_run() {
 install_oh_my_zsh() {
   if [[ -d $TARGET_HOME/.oh-my-zsh ]]; then
     ok "oh-my-zsh is already installed for ${TARGET_USER}"
-    ALREADY_EXTRAS+=("oh-my-zsh")
     return 0
   fi
   if ! have zsh; then
     warn "zsh is not installed, skipping oh-my-zsh"
     return 1
   fi
-  log "Installing oh-my-zsh for ${TARGET_USER}"
-  if extras_run "oh-my-zsh" 'curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh | sh -s -- --unattended'; then
+  if extras_run "oh-my-zsh" 'curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh | sh -s -- --unattended' \
+    "Installing oh-my-zsh for ${TARGET_USER}"; then
     INSTALLED_EXTRAS+=("oh-my-zsh")
     return 0
   fi
@@ -794,8 +865,8 @@ install_opencode() {
     ALREADY_EXTRAS+=("opencode")
     return 0
   fi
-  log "Installing opencode for ${TARGET_USER}"
-  if extras_run "opencode" 'curl -fsSL https://opencode.ai/v2/install | bash'; then
+  if extras_run "opencode" 'curl -fsSL https://opencode.ai/v2/install | bash' \
+    "Installing opencode for ${TARGET_USER}"; then
     INSTALLED_EXTRAS+=("opencode")
     ensure_path_line ".opencode/bin" "opencode"
     return 0
@@ -810,8 +881,8 @@ install_nvm() {
     ensure_nvm_profile
     return 0
   fi
-  log "Installing nvm for ${TARGET_USER}"
-  if extras_run "nvm" "curl -o- ${NVM_INSTALL_URL} | bash"; then
+  if extras_run "nvm" "curl -o- ${NVM_INSTALL_URL} | bash" \
+    "Installing nvm for ${TARGET_USER}"; then
     INSTALLED_EXTRAS+=("nvm")
     ensure_nvm_profile
     return 0
@@ -853,7 +924,8 @@ install_node_lts() {
   fi
   log "Installing Node.js LTS for ${TARGET_USER}"
   # shellcheck disable=SC2016  # $HOME must stay literal for the target shell
-  if extras_run "node-lts" 'source "$HOME/.nvm/nvm.sh" && nvm install --lts && nvm alias default "lts/*"'; then
+  if extras_run "node-lts" 'source "$HOME/.nvm/nvm.sh" && nvm install --lts && nvm alias default "lts/*"' \
+    "Installing Node.js LTS for ${TARGET_USER}"; then
     INSTALLED_EXTRAS+=("node-lts")
     ensure_nvm_profile
     return 0
@@ -867,8 +939,8 @@ install_deno() {
     ALREADY_EXTRAS+=("deno")
     return 0
   fi
-  log "Installing deno for ${TARGET_USER}"
-  if extras_run "deno" "curl -fsSL ${DENO_INSTALL_URL} | sh -s -- -y"; then
+  if extras_run "deno" "curl -fsSL ${DENO_INSTALL_URL} | sh -s -- -y" \
+    "Installing deno for ${TARGET_USER}"; then
     INSTALLED_EXTRAS+=("deno")
     ensure_path_line ".deno/bin" "deno"
     return 0
@@ -903,27 +975,35 @@ install_vscode_server() {
   tmp_dir=$(mktemp -d)
   chmod 0755 "$tmp_dir"
   tarball="$tmp_dir/server.tar.gz"
+  spinner_start "Downloading the VS Code Server ${commit}"
   if ! curl -fsSL --max-time 900 -o "$tarball" "$url"; then
+    spinner_stop
     err "Could not download the VS Code Server"
     rm -rf "$tmp_dir"
     return 1
   fi
+  spinner_stop
   chmod 0644 "$tarball"
 
   if [[ -n $sha ]]; then
+    spinner_start "Checking the VS Code Server checksum"
     if ! printf '%s  %s\n' "$sha" "$tarball" | sha256sum -c - >/dev/null 2>&1; then
+      spinner_stop
       err "Checksum mismatch of the VS Code Server archive"
       rm -rf "$tmp_dir"
       return 1
     fi
+    spinner_stop
   fi
 
-  log "Installing VS Code Server into ${server_dir}"
+  spinner_start "Installing the VS Code Server into ${server_dir}"
   if ! run_as_target "set -e; mkdir -p '${server_dir}'; tar -xzf '${tarball}' -C '${server_dir}' --strip-components=1"; then
+    spinner_stop
     err "Could not extract the VS Code Server"
     rm -rf "$tmp_dir"
     return 1
   fi
+  spinner_stop
   rm -rf "$tmp_dir"
 
   INSTALLED_EXTRAS+=("vscode-server")
@@ -1038,16 +1118,25 @@ apt_run() {
   log_file=$(mktemp)
   if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C \
     "${cmd[@]}" </dev/null >"$log_file" 2>&1; then
-    err "Command failed: ${cmd[*]}"
-    sed 's/^/    /' "$log_file" >&2
+    APT_CMD=${cmd[*]}
     APT_LAST_ERROR=$(grep -m1 -E '^(E:|Err:)' "$log_file" || true)
     if [[ -z $APT_LAST_ERROR ]]; then
       APT_LAST_ERROR="apt-get exited with an error"
     fi
+    APT_LOG=$(cat "$log_file")
     rm -f "$log_file"
     return 1
   fi
   rm -f "$log_file"
+}
+
+# The output of a failed apt-get call, printed after the spinner is stopped.
+report_apt_failure() {
+  err "Command failed: ${APT_CMD:-apt-get}"
+  if [[ -n ${APT_LOG:-} ]]; then
+    printf '%s\n' "$APT_LOG" | sed 's/^/    /' >&2
+  fi
+  APT_LOG=""
 }
 
 # apt-get update limited to a single source file (used by the per-repository
@@ -1144,15 +1233,20 @@ apt_update() {
     strict=0
   fi
 
-  log "Refreshing apt package index"
-
+  spinner_start "Refreshing the apt package index"
   if apt_run update -q; then
+    spinner_stop
+    APT_UPDATED=1
     ok "Package index refreshed"
     return 0
   fi
+  spinner_stop
+  report_apt_failure
 
   warn "apt-get update failed, retrying per repository"
+  spinner_start "Updating the repositories one by one"
   if apt_update_per_source; then
+    spinner_stop
     ok "Package index refreshed for the reachable repositories"
     if ((${#SKIPPED_SOURCES[@]} > 0)); then
       warn "Skipped repositories (usually unreachable or need a subscription):"
@@ -1163,7 +1257,7 @@ apt_update() {
     fi
     return 0
   fi
-
+  spinner_stop
   if ((strict)); then
     die "apt-get update failed for every repository; rerun with --skip-update to use the existing index"
   fi
@@ -1171,10 +1265,13 @@ apt_update() {
 }
 
 install_packages() {
-  log "Installing: ${TO_INSTALL[*]}"
+  spinner_start "Installing the packages"
   if apt_run install -y -q --no-install-recommends "${TO_INSTALL[@]}"; then
+    spinner_stop
     ok "apt-get install completed"
   else
+    spinner_stop
+    report_apt_failure
     warn "apt-get install reported an error; verifying results"
   fi
 }
@@ -1336,6 +1433,8 @@ main() {
   else
     if ((SKIP_UPDATE)); then
       warn "Skipping apt-get update (--skip-update)"
+    elif ((APT_UPDATED)); then
+      log "The package index is already up to date"
     else
       apt_update
     fi
