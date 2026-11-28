@@ -105,6 +105,7 @@ Enter numbers or ranges (e.g. 1,3-5,18), Enter = none, q = quit: 1,3-5
 | `wget`       | загрузка файлов                   |
 | `git`        | система контроля версий           |
 | `vim`        | редактор                           |
+| `neovim`     | neovim (LazyVim ставится сверху)   |
 | `htop`       | монитор процессов                 |
 | `tmux`       | терминальный мультиплексор        |
 | `unzip`      | распаковка zip-архивов            |
@@ -128,6 +129,7 @@ Enter numbers or ranges (e.g. 1,3-5,18), Enter = none, q = quit: 1,3-5
 | `oh-my-zsh` | [ohmyz.sh](https://ohmyz.sh/) | `~/.oh-my-zsh`, шаблон `~/.zshrc` (старый `~/.zshrc` сохраняется как `~/.zshrc.pre-oh-my-zsh`) |
 | `nvm` | [nvm](https://github.com/nvm-sh/nvm) | `~/.nvm` + блок в rc-файл login-шелла |
 | `node-lts` | Node.js LTS через nvm | `~/.nvm/versions/node/*`, alias `default` → `lts/*` |
+| `lazynvim` | [LazyVim](https://www.lazyvim.org/) — конфиг neovim | `~/.config/nvim` (starter-репозиторий) |
 | `deno` | [deno](https://deno.com/) | `~/.deno` |
 | `opencode` | [opencode](https://opencode.ai/) | `~/.opencode/bin` |
 | `vscode-server` | VS Code Server для Remote-SSH | `~/.vscode-server/bin/<commit>/` |
@@ -197,9 +199,9 @@ sudo ./install.sh --defaults nginx
 | `--defaults`    | ставить набор по умолчанию **плюс** указанные пакеты     |
 | `-v`, `--verbose`| показывать полный вывод `apt-get`                        |
 | `-y`, `--yes`   | без меню, ставить весь набор по умолчанию                |
-| `--no-extras`   | не ставить extras (oh-my-zsh, nvm, node-lts, deno, opencode, vscode-server) |
+| `--no-extras`   | не ставить extras (oh-my-zsh, nvm, node-lts, lazynvim, deno, opencode, vscode-server) |
 | `--extras LIST` | ставить только указанные extras, через запятую            |
-| `--chsh`        | сделать `zsh` shell по умолчанию для пользователя        |
+| `--no-chsh`     | не менять shell по умолчанию (по умолчанию ставится `zsh`) |
 
 Меню показывается, только если пользователь ничего не указал явно: нет
 позиционных пакетов, нет `--extras`, нет `--yes`. Позиционные аргументы
@@ -208,6 +210,10 @@ sudo ./install.sh --defaults nginx
 
 Extras ставятся всегда (кроме `--no-extras`), независимо от списка apt-пакетов.
 `--extras` ограничивает их состав.
+
+После установки `zsh` становится shell по умолчанию для того пользователя,
+от имени которого запущен скрипт (`chsh`), а сам `zsh` добавляется в
+`/etc/shells`. Отключается флагом `--no-chsh`.
 
 ## Коды возврата
 

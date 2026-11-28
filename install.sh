@@ -20,6 +20,7 @@ DEFAULT_PACKAGES=(
   wget
   git
   vim
+  neovim
   htop
   tmux
   unzip
@@ -43,6 +44,7 @@ DEFAULT_EXTRAS=(
   oh-my-zsh
   nvm
   node-lts
+  lazynvim
   deno
   opencode
   vscode-server
@@ -60,7 +62,7 @@ SKIP_UPDATE=0
 VERBOSE=0
 USE_DEFAULTS=0
 EXTRAS_ENABLED=1
-CHSH=0
+CHSH=1
 YES=0
 INTERACTIVE=1
 MENU_SELECTED=0
@@ -246,7 +248,7 @@ Options:
   -y, --yes          Do not show the menu, install the default set
       --no-extras    Skip the extras (${DEFAULT_EXTRAS[*]})
       --extras LIST  Install only the listed extras (comma separated)
-      --chsh         Set zsh as the default shell of the target user
+      --no-chsh      Do not make zsh the default shell of the target user
 
 Examples:
   # interactive checklist
@@ -386,8 +388,8 @@ parse_args() {
         fi
         IFS=',' read -r -a EXTRAS_SELECTED <<<"$1"
         ;;
-      --chsh)
-        CHSH=1
+      --no-chsh)
+        CHSH=0
         ;;
       -y | --yes)
         YES=1
@@ -550,6 +552,14 @@ list_contains() {
     fi
   done
   return 1
+}
+
+# Adds an extra to the list of installed ones, without duplicates.
+mark_extra_installed() {
+  local item=$1
+  if ! list_contains "$item" "${INSTALLED_EXTRAS[@]}"; then
+    INSTALLED_EXTRAS+=("$item")
+  fi
 }
 
 have_tty() {
@@ -868,7 +878,7 @@ install_oh_my_zsh() {
   fi
   if extras_run "oh-my-zsh" 'curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh | sh -s -- --unattended' \
     "Installing oh-my-zsh for ${TARGET_USER}"; then
-    INSTALLED_EXTRAS+=("oh-my-zsh")
+    mark_extra_installed "oh-my-zsh"
     return 0
   fi
   return 1
@@ -882,7 +892,7 @@ install_opencode() {
   fi
   if extras_run "opencode" 'curl -fsSL https://opencode.ai/v2/install | bash' \
     "Installing opencode for ${TARGET_USER}"; then
-    INSTALLED_EXTRAS+=("opencode")
+    mark_extra_installed "opencode"
     ensure_path_line ".opencode/bin" "opencode"
     return 0
   fi
@@ -898,7 +908,7 @@ install_nvm() {
   fi
   if extras_run "nvm" "curl -o- ${NVM_INSTALL_URL} | bash" \
     "Installing nvm for ${TARGET_USER}"; then
-    INSTALLED_EXTRAS+=("nvm")
+    mark_extra_installed "nvm"
     ensure_nvm_profile
     return 0
   fi
@@ -941,7 +951,7 @@ install_node_lts() {
   # shellcheck disable=SC2016  # $HOME must stay literal for the target shell
   if extras_run "node-lts" 'source "$HOME/.nvm/nvm.sh" && nvm install --lts && nvm alias default "lts/*"' \
     "Installing Node.js LTS for ${TARGET_USER}"; then
-    INSTALLED_EXTRAS+=("node-lts")
+    mark_extra_installed "node-lts"
     ensure_nvm_profile
     return 0
   fi
@@ -956,8 +966,30 @@ install_deno() {
   fi
   if extras_run "deno" "curl -fsSL ${DENO_INSTALL_URL} | sh -s -- -y" \
     "Installing deno for ${TARGET_USER}"; then
-    INSTALLED_EXTRAS+=("deno")
+    mark_extra_installed "deno"
     ensure_path_line ".deno/bin" "deno"
+    return 0
+  fi
+  return 1
+}
+
+# LazyVim is a neovim distribution: the starter repository is cloned into
+# ~/.config/nvim. An existing configuration is never overwritten.
+install_lazynvim() {
+  if [[ -d $TARGET_HOME/.config/nvim ]]; then
+    ok "LazyVim is already configured in ${TARGET_HOME}/.config/nvim"
+    ALREADY_EXTRAS+=("lazynvim")
+    return 0
+  fi
+  if ! have nvim; then
+    warn "neovim is not installed, skipping LazyVim"
+    return 1
+  fi
+  # shellcheck disable=SC2016  # $HOME must stay literal for the target shell
+  if extras_run "lazynvim" \
+    'mkdir -p "$HOME/.config" && git clone --depth 1 https://github.com/LazyVim/starter "$HOME/.config/nvim" && rm -rf "$HOME/.config/nvim/.git"' \
+    "Installing LazyVim for ${TARGET_USER}"; then
+    mark_extra_installed "lazynvim"
     return 0
   fi
   return 1
@@ -1021,7 +1053,7 @@ install_vscode_server() {
   spinner_stop
   rm -rf "$tmp_dir"
 
-  INSTALLED_EXTRAS+=("vscode-server")
+  mark_extra_installed "vscode-server"
   return 0
 }
 
@@ -1096,6 +1128,9 @@ install_extras() {
           deno)
             install_deno || FAILED_EXTRAS+=("$extra")
             ;;
+          lazynvim)
+            install_lazynvim || FAILED_EXTRAS+=("$extra")
+            ;;
           opencode)
             install_opencode || FAILED_EXTRAS+=("$extra")
             ;;
@@ -1113,10 +1148,6 @@ install_extras() {
         ok "Extras installed: ${INSTALLED_EXTRAS[*]}"
       fi
     fi
-  fi
-
-  if ((CHSH)); then
-    set_default_shell_zsh
   fi
 }
 
@@ -1380,6 +1411,10 @@ run_dry_run() {
   else
     printf '  %-18s %s\n' "extras:" "skipped (--no-extras)" >&2
   fi
+
+  if ((CHSH)); then
+    printf '  %-18s %s\n' "default shell:" "zsh" >&2
+  fi
 }
 
 main() {
@@ -1472,7 +1507,11 @@ main() {
   fi
 
   if ((DRY_RUN == 0)); then
+    resolve_target_user
     install_extras
+    if ((CHSH)); then
+      set_default_shell_zsh
+    fi
     print_summary
 
     if ((${#UNAVAILABLE[@]} > 0)) || ((${#FAILED[@]} > 0)) || ((${#FAILED_EXTRAS[@]} > 0)); then
